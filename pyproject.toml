@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "decathlon-mcp-cn"
+version = "0.1.0"
+description = "迪卡侬中国购买记录只读 MCP server（非官方）：查询门店/小程序/官网订单"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "yiumanlenong" }]
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.0"]
+
+[project.scripts]
+decathlon-mcp-cn = "decathlon_mcp_cn.server:main"
+decathlon-import-auth = "decathlon_mcp_cn.import_auth:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
