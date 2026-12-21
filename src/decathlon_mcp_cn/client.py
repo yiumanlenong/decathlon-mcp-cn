@@ -244,7 +244,7 @@ def list_orders(source="all", page=None, page_size=12):
             data = json.loads(text)
         except json.JSONDecodeError:
             raise AuthError(f"订单接口返回非 JSON 内容：{text[:300]}")
-        batch = data.get("orders")
+        batch = data.get("orders") or (data.get("data") or {}).get("orders")
         if batch is None:
             raise AuthError(
                 f"订单接口返回结构与预期不符（无 orders 字段），原样透传：{text[:1000]}"
