@@ -302,3 +302,401 @@ def summarize_order(order):
         "store_name": store,
         "items": summary_items,
     }
+
+
+BFF_HOST = "https://mpm-store.decathlon.com.cn"
+SEARCH_PATH = "/wcc_bff/api/v1/search_engine/text"
+ANON_TOKEN_PATH = "/facade_identification/connection/api/v1/dcn_cn/anonymous_token"
+
+
+def fetch_anonymous_token():
+    """商品搜索免登录：官网前端用匿名 token 调搜索接口。"""
+    import uuid
+
+    headers = {}
+    api_key = fetch_api_key()
+    if api_key:
+        headers["x-api-key"] = api_key
+    status, text = http(
+        "POST",
+        API_HOST + ANON_TOKEN_PATH,
+        headers=headers,
+        body={"client_name": "DCN", "social_id": str(uuid.uuid4())},
+    )
+    if status != 200:
+        raise AuthError(f"匿名 token 接口返回 {status}：{text[:300]}")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise AuthError(f"匿名 token 接口返回非 JSON 内容：{text[:300]}")
+    token = (data.get("data") or {}).get("user_token")
+    if not token:
+        raise AuthError(f"匿名 token 接口返回结构与预期不符：{text[:300]}")
+    return token
+
+
+def search_products(keyword, page=1, page_size=20):
+    """按关键词搜索官网在售商品（免登录，只读）。
+
+    返回接口 data 原始结构：total / pageNum / pageSize / list，
+    list 每项含 dsmTitle、brandDisplayName、price、dsmCode 等。
+    注意：搜索是模糊匹配，搜不到的词会返回近似结果，
+    判断某商品是否在售要看 list 里有没有它本身。
+    """
+    token = fetch_anonymous_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    api_key = fetch_api_key()
+    if api_key:
+        headers["x-api-key"] = api_key
+    status, text = http(
+        "POST",
+        BFF_HOST + SEARCH_PATH,
+        headers=headers,
+        body={
+            "filters": [],
+            "pageNum": page,
+            "pageSize": page_size,
+            "sort": "default",
+            "text": keyword,
+        },
+    )
+    if status != 200:
+        raise AuthError(f"商品搜索接口返回 {status}：{text[:300]}")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise AuthError(f"商品搜索接口返回非 JSON 内容：{text[:300]}")
+    result = data.get("data") or data
+    if not isinstance(result, dict) or "list" not in result:
+        raise AuthError(f"商品搜索接口返回结构与预期不符：{text[:1000]}")
+    return result
+
+
+def summarize_product(product):
+    price = product.get("price") or {}
+    return {
+        "name": product.get("dsmTitle"),
+        "brand": product.get("brandDisplayName"),
+        "price": price.get("activePrice"),
+        "list_price": price.get("listPrice"),
+        "dsm_code": product.get("dsmCode"),
+        "model_code": product.get("modelCode"),
+        "item_code": product.get("randomItemCode"),
+        "label": (product.get("label") or {}).get("text"),
+        "url": (
+            "https://www.decathlon.com.cn/product-detail?dsm_code="
+            + str(product.get("dsmCode"))
+            + "&model_code="
+            + str(product.get("modelCode"))
+            if product.get("dsmCode")
+            else None
+        ),
+    }
+
+
+def _authed_http(method, url, body=None):
+    """带登录 token 的请求，401/403 时续期一次重试。"""
+    auth = load_auth()
+    for attempt in range(2):
+        headers = {"Authorization": f"Bearer {auth['token']}"}
+        api_key = fetch_api_key()
+        if api_key:
+            headers["x-api-key"] = api_key
+        status, text = http(method, url, headers=headers, body=body)
+        if status in (401, 403) and attempt == 0:
+            new_auth = refresh_token(auth)
+            if new_auth:
+                auth = new_auth
+                continue
+        return status, text
+    return status, text
+
+
+def _parse_json(status, text, what):
+    if status != 200:
+        raise AuthError(f"{what}接口返回 {status}：{text[:300]}")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        raise AuthError(f"{what}接口返回非 JSON 内容：{text[:300]}")
+
+
+def get_product(dsm_code):
+    """商品详情（免登录）：颜色/尺码/价格/上下架/线上库存。
+
+    接口：GET mpm-store.../wcc_bff/api/v1/product/data?dsm_code=
+    线上库存另调 facade_order/api/v4/stock/online_stocks。
+    """
+    token = fetch_anonymous_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    api_key = fetch_api_key()
+    if api_key:
+        headers["x-api-key"] = api_key
+    status, text = http(
+        "GET",
+        BFF_HOST + "/wcc_bff/api/v1/product/data?dsm_code=" + str(dsm_code),
+        headers=headers,
+    )
+    data = _parse_json(status, text, "商品详情")
+    dsm = (data.get("data") or {}).get("dsm")
+    if not dsm:
+        raise AuthError(f"商品详情接口返回结构与预期不符：{text[:500]}")
+    item_codes = [
+        item["item_code"]
+        for model in dsm.get("models") or []
+        for item in model.get("items") or []
+        if item.get("item_code")
+    ]
+    stocks = {}
+    if item_codes:
+        status, text = http(
+            "GET",
+            API_HOST
+            + "/facade_order/api/v4/stock/online_stocks?item_codes="
+            + ",".join(item_codes)
+            + "&province=&city=",
+            headers=headers,
+        )
+        if status == 200:
+            try:
+                for row in json.loads(text).get("data") or []:
+                    stocks[row.get("item_code")] = row.get("quantity")
+            except json.JSONDecodeError:
+                pass
+    models = []
+    for model in dsm.get("models") or []:
+        models.append(
+            {
+                "color": model.get("color_label"),
+                "model_code": model.get("model_code"),
+                "sale_state": model.get("sale_state"),
+                "price": (model.get("price") or {}).get("active_price"),
+                "list_price": (model.get("price") or {}).get("list_price"),
+                "sizes": [
+                    {
+                        "size": item.get("size_label") or item.get("size"),
+                        "item_code": item.get("item_code"),
+                        "price": (item.get("price") or {}).get("active_price"),
+                        "online_stock": stocks.get(item.get("item_code")),
+                    }
+                    for item in model.get("items") or []
+                ],
+            }
+        )
+    return {
+        "dsm_code": dsm.get("dsm_code"),
+        "name": (dsm.get("models") or [{}])[0].get("web_label"),
+        "brand": dsm.get("brand_display_name"),
+        "family": dsm.get("family"),
+        "price": dsm.get("price"),
+        "is_out_of_stock": dsm.get("is_out_of_stock"),
+        "catch_line": dsm.get("catch_line"),
+        "designed_for": dsm.get("designed_for"),
+        "models": models,
+        "url": "https://www.decathlon.com.cn/product-detail?dsm_code="
+        + str(dsm.get("dsm_code")),
+    }
+
+
+def store_stock(item_code, province="广东省", city="深圳市"):
+    """门店库存（免登录）：某 SKU 在指定城市各门店的库存。
+
+    接口：POST facade_order/api/v2/store_stocks
+    body {"deal_outline":{"item_list":[{"item_code":...}]},
+          "shipping_outline":{"province":...,"city":...}}
+    """
+    token = fetch_anonymous_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    api_key = fetch_api_key()
+    if api_key:
+        headers["x-api-key"] = api_key
+    status, text = http(
+        "POST",
+        API_HOST + "/facade_order/api/v2/store_stocks",
+        headers=headers,
+        body={
+            "deal_outline": {"item_list": [{"item_code": str(item_code)}]},
+            "shipping_outline": {"province": province, "city": city},
+        },
+    )
+    data = _parse_json(status, text, "门店库存")
+    stores = data.get("data") or []
+    return {
+        "item_code": str(item_code),
+        "province": province,
+        "city": city,
+        "stores": [
+            {
+                "store_name": s.get("store_name"),
+                "district": s.get("district"),
+                "address": s.get("ship_area"),
+                "stock": s.get("item_stock"),
+            }
+            for s in stores
+        ],
+    }
+
+
+def _fetch_frontend_config():
+    """从官网 JS 动态读取前端公开配置（apiKey、会员加密密钥等）。"""
+    status, html = http("GET", HOME_URL, headers={"User-Agent": "python-urllib"})
+    if status != 200:
+        return {}
+    m = re.search(r"/_nuxt/pages/app/app\.[0-9a-f]+\.js", html)
+    if not m:
+        return {}
+    status, js = http(
+        "GET",
+        "https://www.decathlon.com.cn" + m.group(0),
+        headers={"User-Agent": "python-urllib"},
+    )
+    if status != 200:
+        return {}
+    config = {}
+    for name in ("apiKey", "membershipEncryptionSecret"):
+        m = re.search(name + r'\s*:\s*"([^"]+)"', js)
+        if m:
+            config[name] = m.group(1)
+    m = re.search(r'iv:[^,]*parse\("([^"]+)"\)', js)
+    if m:
+        config["membership_iv"] = m.group(1)
+    return config
+
+
+def member_info():
+    """会员信息（需登录）：昵称、会员卡号、活力值余额等。
+
+    person_info 接口返回 AES-CBC 加密的 data，密钥与 IV 都是
+    官网前端公开配置，运行时从官网 JS 动态读取后解密。
+    解密需要 cryptography 包（mcp 依赖链通常已带）。
+    活力值另调 facade_benefits/api/v2/energy_point/accounts。
+    """
+    status, text = _authed_http(
+        "GET",
+        API_HOST
+        + "/facade_identification/connection/encr/api/v1/person_info"
+        + "?client_name=DCN&optional_infos=ALL",
+    )
+    data = _parse_json(status, text, "会员信息")
+    encrypted = data.get("data")
+    if not isinstance(encrypted, str):
+        raise AuthError(f"会员信息接口返回结构与预期不符：{text[:300]}")
+    config = _fetch_frontend_config()
+    secret = config.get("membershipEncryptionSecret")
+    iv = config.get("membership_iv")
+    if not secret or not iv:
+        raise AuthError("未能从官网 JS 读取会员加密配置，官网可能已改版。")
+    try:
+        from cryptography.hazmat.primitives.ciphers import (
+            Cipher,
+            algorithms,
+            modes,
+        )
+    except ImportError:
+        raise AuthError(
+            "解密会员信息需要 cryptography 包，请 pip install cryptography。"
+        )
+    import base64
+
+    ciphertext = base64.b64decode(encrypted)
+    decryptor = Cipher(
+        algorithms.AES(secret.encode()), modes.CBC(iv.encode())
+    ).decryptor()
+    plain = decryptor.update(ciphertext) + decryptor.finalize()
+    plain = plain[: -plain[-1]]  # 去 PKCS7 填充
+    info = json.loads(plain).get("data") or {}
+    result = {
+        "nick_name": info.get("nick_name"),
+        "name": (info.get("last_name") or "") + (info.get("first_name") or ""),
+        "card_number": info.get("card_number"),
+        "mobile": info.get("mobile"),
+        "creation_date": info.get("creation_date"),
+        "favorite_store_id": info.get("favorite_store"),
+        "favorite_sports": [
+            s.get("sport_name") for s in info.get("favorite_sports") or []
+        ],
+        "energy_point_balance": None,
+    }
+    if info.get("card_number"):
+        status, text = _authed_http(
+            "GET",
+            API_HOST
+            + "/facade_benefits/api/v2/energy_point/accounts?card_number="
+            + str(info["card_number"])
+            + "&client_name=DCN",
+        )
+        if status == 200:
+            try:
+                result["energy_point_balance"] = (
+                    json.loads(text).get("data") or {}
+                ).get("point_balance")
+            except json.JSONDecodeError:
+                pass
+    return result
+
+
+def list_coupons(status="AVAILABLE", page=1, page_size=15):
+    """我的优惠券（需登录）。status: AVAILABLE / USED。"""
+    url = (
+        BFF_HOST
+        + "/wcc_bff/api/v1/easy/promotion/coupons?coupon_type=ALL&status="
+        + status
+        + f"&page_offset={page}&page_limit={page_size}"
+    )
+    http_status, text = _authed_http("GET", url)
+    data = _parse_json(http_status, text, "优惠券")
+    result = data.get("data") or {}
+    return {
+        "status": status,
+        "total_count": result.get("total_count"),
+        "coupons": result.get("coupons") or [],
+    }
+
+
+def list_gift_cards(page=1, page_size=12):
+    """我的礼品卡（需登录）。"""
+    url = (
+        API_HOST
+        + f"/workshop/gift-card/gift_cards?queryStatus=1&page={page}&size={page_size}"
+    )
+    status, text = _authed_http("GET", url)
+    data = _parse_json(status, text, "礼品卡")
+    result = data.get("data") or {}
+    return {"total": result.get("total"), "gift_cards": result.get("list") or []}
+
+
+def list_favorites(page=1, page_size=10):
+    """收藏夹（需登录）。"""
+    url = (
+        BFF_HOST
+        + f"/wcc_bff/api/v1/wish/list/items?page_offset={page}&page_limit={page_size}"
+    )
+    status, text = _authed_http("GET", url)
+    data = _parse_json(status, text, "收藏夹")
+    result = data.get("data") or {}
+    return {
+        "total_count": result.get("total_count"),
+        "favorites": result.get("data") or [],
+    }
+
+
+def get_order_detail(order_id):
+    """官网/小程序订单详情（需登录）。
+
+    接口：GET mpm-store.../wcc_bff/api/v1/wechat/order/v4/details/?dkt_order_id=
+    门店订单没有详情接口，传门店订单号会返回 500；
+    门店订单的全部信息都在 list_orders 列表里。
+    """
+    url = (
+        BFF_HOST
+        + "/wcc_bff/api/v1/wechat/order/v4/details/?dkt_order_id="
+        + str(order_id)
+    )
+    status, text = _authed_http("GET", url)
+    if status != 200:
+        raise AuthError(
+            f"订单详情接口返回 {status}：{text[:300]}。"
+            "门店订单无详情接口，信息以 list_orders 列表为准；"
+            "此接口只适用于官网/小程序订单。"
+        )
+    return _parse_json(status, text, "订单详情")
