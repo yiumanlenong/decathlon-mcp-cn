@@ -183,7 +183,9 @@ def refresh_token(auth):
         data = json.loads(text)
     except json.JSONDecodeError:
         return None
-    # 返回字段名未实测，按登录接口的命名兼容几种写法
+    # 实测返回结构：{"code":"I05-1001","data":{"user_token":...,"refresh_code":...}}
+    if isinstance(data.get("data"), dict):
+        data = data["data"]
     new_token = data.get("user_token") or data.get("token")
     if not new_token:
         return None
