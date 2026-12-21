@@ -112,7 +112,7 @@ claude mcp add decathlon -- /path/to/decathlon-mcp-cn/.venv/bin/decathlon-mcp-cn
 ## 已知未知数
 
 - `refresh_code` 关掉浏览器后能存活多久，未实测。续期失败时需重新登录导出导入。
-- 续期接口返回的字段名按登录接口命名兼容猜测，未用真实账号实测。
+- 2026-12-21 实测续期接口：返回 `{"code":"I05-1001","data":{"user_token":...,"refresh_code":...}}`，每次续期 refresh_code 都会轮换，旧的立即失效；工具已按此结构解析并回写。
 - 2026-12-21 已用真实账号验证：订单列表、门店名、商品名、金额与小程序购买记录逐笔一致。接口返回结构为 `data.orders`。
 - token 与浏览器会话是否互踢，未实测。
 
