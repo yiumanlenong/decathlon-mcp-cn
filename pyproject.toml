@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "yiumanlenong" }]
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.0"]
+dependencies = ["mcp>=1.0", "cryptography"]
 
 [project.scripts]
 decathlon-mcp-cn = "decathlon_mcp_cn.server:main"
